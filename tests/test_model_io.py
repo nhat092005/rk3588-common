@@ -157,3 +157,89 @@ def test_postprocess_normalized_boxes_use_imgsz():
             np.array([0.375, 0.25, 0.625, 0.75]) * imgsz,
             atol=1e-3,
         )
+
+
+def test_input_hw():
+    assert io.input_hw(640) == (640, 640)
+    assert io.input_hw((576, 1024)) == (576, 1024)
+
+
+@pytest.mark.parametrize("shape", [(941, 1672), (1086, 1448), (640, 640)])
+def test_preprocess_rect(shape):
+    h0, w0 = shape
+    bgr = np.random.default_rng(0).integers(
+        0, 255, (h0, w0, 3), dtype=np.uint8
+    )
+    x, (gain, left, top, w0_, h0_) = io.preprocess(bgr, (576, 1024))
+    assert x.shape == (1, 576, 1024, 3)
+    assert (w0_, h0_) == (w0, h0)
+    # the image sits inside the input; the rest is the 114 border
+    inner_w, inner_h = round(w0 * gain), round(h0 * gain)
+    assert inner_w <= 1024
+    assert inner_h <= 576
+    # fills one axis (Ultralytics rounds twice, so up to 2 px short)
+    assert min(1024 - inner_w, 576 - inner_h) <= 2
+    assert left >= 0
+    assert top >= 0
+    assert left + inner_w <= 1024
+    assert top + inner_h <= 576
+
+
+def test_preprocess_rect_box_round_trip():
+    # A box in letterboxed input pixels maps back to the original box.
+    bgr = np.zeros((941, 1672, 3), dtype=np.uint8)
+    _, (gain, left, top, w0, h0) = io.preprocess(bgr, (576, 1024))
+    pred = np.zeros((1, 6, 1), dtype=np.float32)
+    box = np.array([200.0, 100.0, 400.0, 300.0])  # xyxy in the input
+    pred[0, :4, 0] = [
+        (box[0] + box[2]) / 2,
+        (box[1] + box[3]) / 2,
+        box[2] - box[0],
+        box[3] - box[1],
+    ]
+    pred[0, 4, 0] = 0.9
+    det = io.postprocess(
+        pred, (gain, left, top, w0, h0), False, 0.25, (576, 1024)
+    )
+    np.testing.assert_allclose(
+        det[0, :4],
+        [
+            (200 - left) / gain,
+            (100 - top) / gain,
+            (400 - left) / gain,
+            (300 - top) / gain,
+        ],
+        atol=1e-3,
+    )
+
+
+def test_anchors_and_strides_rect():
+    pts, st = io.anchors_and_strides((576, 1024))
+    assert pts.shape == (72 * 128 + 36 * 64 + 18 * 32, 2)
+    assert st.shape == (pts.shape[0],)
+    # row-major like a (C, H, W) tensor: x runs fastest, then y
+    assert pts[0].tolist() == [0.5, 0.5]
+    assert pts[1].tolist() == [1.5, 0.5]
+    assert pts[128].tolist() == [0.5, 1.5]
+    assert pts[72 * 128 - 1].tolist() == [127.5, 71.5]
+    assert pts[72 * 128].tolist() == [0.5, 0.5]  # next level starts
+    assert set(st[: 72 * 128].tolist()) == {8.0}
+
+
+def test_anchors_square_unchanged_by_tuple():
+    a, sa = io.anchors_and_strides(640)
+    b, sb = io.anchors_and_strides((640, 640))
+    assert np.array_equal(a, b)
+    assert np.array_equal(sa, sb)
+
+
+def test_postprocess_normalized_boxes_rect():
+    # Centre box, 0.25 of the width and 0.5 of the height of a
+    # 576 x 1024 input.
+    pred = np.zeros((1, 6, 1), dtype=np.float32)
+    pred[0, :4, 0] = [0.5, 0.5, 0.25, 0.5]
+    pred[0, 4, 0] = 0.9
+    det = io.postprocess(pred, (1.0, 0, 0, 1024, 576), True, 0.25, (576, 1024))
+    np.testing.assert_allclose(
+        det[0, :4], [384.0, 144.0, 640.0, 432.0], atol=1e-3
+    )

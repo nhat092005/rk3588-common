@@ -57,23 +57,46 @@ def list_images(images_dir: str | Path) -> list[Path]:
     )
 
 
+def input_hw(imgsz: int | tuple[int, int]) -> tuple[int, int]:
+    """Return the model input as (height, width); an int is square."""
+    if isinstance(imgsz, int):
+        return imgsz, imgsz
+    h, w = imgsz
+    return int(h), int(w)
+
+
 def preprocess(
-    bgr: np.ndarray, imgsz: int = IMGSZ
+    bgr: np.ndarray, imgsz: int | tuple[int, int] = IMGSZ
 ) -> tuple[np.ndarray, tuple]:
-    """Convert BGR image to (1, imgsz, imgsz, 3) uint8 RGB input."""
+    """Convert BGR image to (1, H, W, 3) uint8 RGB input.
+
+    imgsz is an int (square) or (H, W). Like Ultralytics val, the long
+    side is first resized to max(H, W), then LetterBox fits the result
+    into (H, W).
+    """
+    th, tw = input_hw(imgsz)
+    long_side = max(th, tw)
     h0, w0 = bgr.shape[:2]
-    r = imgsz / max(h0, w0)
+    r = long_side / max(h0, w0)
     img = bgr
     if r != 1:  # BaseDataset.load_image(rect_mode=True)
         img = cv2.resize(
             bgr,
-            (min(math.ceil(w0 * r), imgsz), min(math.ceil(h0 * r), imgsz)),
+            (
+                min(math.ceil(w0 * r), long_side),
+                min(math.ceil(h0 * r), long_side),
+            ),
             interpolation=cv2.INTER_LINEAR,
         )
     h, w = img.shape[:2]
-    # LetterBox(scaleup=False, center=True): r2 <= 1 and
-    # new_unpad == (w, h) after the resize above
-    dw, dh = (imgsz - w) / 2, (imgsz - h) / 2
+    # LetterBox(new_shape=(H, W), scaleup=False, center=True). For a
+    # square input r2 == 1 and new_unpad == (w, h), so nothing changes.
+    r2 = min(th / h, tw / w, 1.0)
+    new_unpad = round(w * r2), round(h * r2)
+    if (w, h) != new_unpad:
+        img = cv2.resize(img, new_unpad, interpolation=cv2.INTER_LINEAR)
+        w, h = new_unpad
+    dw, dh = (tw - w) / 2, (th - h) / 2
     top, bottom = round(dh - 0.1), round(dh + 0.1)
     left, right = round(dw - 0.1), round(dw + 0.1)
     img = cv2.copyMakeBorder(
@@ -115,14 +138,16 @@ def postprocess(
     meta: tuple,
     normalized: bool,
     conf_thres: float = CONF,
-    imgsz: int = IMGSZ,
+    imgsz: int | tuple[int, int] = IMGSZ,
 ) -> np.ndarray:
     """Convert raw (1, 4 + nc, anchors) to (N, 6) pixel detections."""
     x = pred[0].T.astype(np.float32)  # (anchors, 4 + nc)
     if (
         normalized
     ):  # Ultralytics INT8 RKNN exports divide boxes by the input size
-        x[:, :4] *= imgsz
+        th, tw = input_hw(imgsz)
+        x[:, [0, 2]] *= tw  # cx, w
+        x[:, [1, 3]] *= th  # cy, h
     scores = x[:, 4:]
     cls = scores.argmax(1)
     conf = scores[np.arange(len(cls)), cls]
@@ -155,7 +180,7 @@ def postprocess_raw(
     normalized: bool,
     split: bool = False,
     conf_thres: float = CONF,
-    imgsz: int = IMGSZ,
+    imgsz: int | tuple[int, int] = IMGSZ,
 ) -> np.ndarray:
     """Post-process raw RKNNLite.inference output list into detections.
 
@@ -173,24 +198,30 @@ def postprocess_raw(
 
 
 def anchors_and_strides(
-    imgsz: int = 640, strides: tuple[int, ...] = (8, 16, 32)
+    imgsz: int | tuple[int, int] = 640,
+    strides: tuple[int, ...] = (8, 16, 32),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Generate anchor points (A, 2) and strides (A,) in row order."""
+    """Generate anchor points (A, 2) and strides (A,) in row order.
+
+    imgsz is an int (square) or (H, W). Each level is H // s rows of
+    W // s columns, flattened row by row like a (C, H, W) tensor.
+    """
+    th, tw = input_hw(imgsz)
     pts, st = [], []
     for s in strides:
-        n = imgsz // s
+        ny, nx = th // s, tw // s
         sy, sx = np.meshgrid(
-            np.arange(n) + 0.5, np.arange(n) + 0.5, indexing="ij"
+            np.arange(ny) + 0.5, np.arange(nx) + 0.5, indexing="ij"
         )
         pts.append(np.stack((sx, sy), -1).reshape(-1, 2))
-        st.append(np.full(n * n, s, dtype=np.float32))
+        st.append(np.full(ny * nx, s, dtype=np.float32))
     return np.concatenate(pts).astype(np.float32), np.concatenate(st)
 
 
 def decode_split(
     boxes: np.ndarray,
     scores: np.ndarray,
-    imgsz: int = 640,
+    imgsz: int | tuple[int, int] = 640,
     reg_max: int | None = None,
     strides: tuple[int, ...] = (8, 16, 32),
 ) -> np.ndarray:
